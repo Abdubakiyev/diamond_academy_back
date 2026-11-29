@@ -962,3 +962,12 @@ model AiEvaluation {
   @@index([status])
   @@index([reviewedById])
 }
+
+// ⚙️ Sayt sozlamalari (bitta qator: id = "main")
+model SiteSetting {
+  id                     String   @id @default("main")
+  // true  = ota-ona o'quvchiga ulanish uchun admin ruxsati kerak
+  // false = ruxsat shart emas, ota-ona istalgan o'quvchi statistikasini ko'radi
+  parentApprovalRequired Boolean  @default(true)
+  updatedAt              DateTime @updatedAt
+}

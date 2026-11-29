@@ -12,6 +12,7 @@ import { ParentLinkStatus, Role } from '@prisma/client';
 import { PrismaService } from 'src/core/prisma/prisma.service';
 import { StudentService } from '../student/student.service';
 import { ParentRegisterDto } from './dto/parent.dto';
+import { SettingsService } from '../settings/settings.service';
 
 const MAX_LINKS = 10; // bitta ota-ona ko'pi bilan nechta so'rov yubora oladi
 
@@ -21,6 +22,7 @@ export class ParentService {
     private prisma: PrismaService,
     private jwt: JwtService,
     private students: StudentService,
+    private settings: SettingsService,
   ) {}
 
   /* ───────────── Ro'yxatdan o'tish / kirish ───────────── */
@@ -108,7 +110,7 @@ export class ParentService {
       throw new BadRequestException(`Ko‘pi bilan ${MAX_LINKS} ta so‘rov yuborish mumkin`);
     }
 
-    const auto = process.env.PARENT_AUTO_APPROVE === 'true';
+    const auto = !(await this.settings.isParentApprovalRequired());
     return this.prisma.parentStudent.create({
       data: {
         parentId,
