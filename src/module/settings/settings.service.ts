@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ParentLinkStatus } from '@prisma/client';
-import { PrismaService } from '../../prisma/prisma.service';
+import { PrismaService } from 'src/core/prisma/prisma.service';
 
 @Injectable()
 export class SettingsService {
