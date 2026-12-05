@@ -5,6 +5,8 @@ import { StorageService } from '../storage/storage.service';
 
 const READ_URL_TTL = 6 * 60 * 60;
 const AUDIO_URL_TTL = 20 * 60;
+/** Practice'da foydalanuvchi audioni to'xtatib, orqaga qaytarib uzoq tinglashi mumkin: havola uzoqroq amal qiladi */
+const PRACTICE_AUDIO_URL_TTL = 3 * 60 * 60;
 
 type Plays = Record<string, number>;
 
@@ -37,8 +39,15 @@ export class SectionContentService {
     return url;
   }
 
-  /** Bo'lim savollari + talabaning saqlangan javoblari. isCorrect, acceptedAnswers, rubric, explanation CHIQMAYDI. */
-  async buildContent(sectionId: string, sectionAttemptId: string) {
+  /**
+   * Bo'lim savollari + talabaning saqlangan javoblari. isCorrect, acceptedAnswers, rubric, explanation CHIQMAYDI.
+   * opts.practice = true bo'lsa, audio uchun eshittirish limiti ko'rsatilmaydi (cheksiz).
+   */
+  async buildContent(sectionId: string, sectionAttemptId: string, opts: { practice?: boolean } = {}) {
+    const practice = !!opts.practice;
+    const audioInfo = (limit: number, played: number) =>
+      practice ? { playLimit: null as number | null, played, unlimited: true } : { playLimit: limit as number | null, played };
+
     const [section, sa, answers] = await Promise.all([
       this.prisma.examSection.findUnique({
         where: { id: sectionId },
@@ -115,8 +124,8 @@ export class SectionContentService {
         prepTimeSec: p.prepTimeSec,
         answerTimeSec: p.answerTimeSec,
         meta: p.meta,
-        // Audio havolasi bu yerda berilmaydi: POST /exam-attempt/:id/audio orqali, limit hisobi bilan olinadi
-        audio: listening && (p.audioKey || p.audioUrl) ? { playLimit: p.audioPlayLimit, played: plays[`p:${p.id}`] ?? 0 } : null,
+        // Audio havolasi bu yerda berilmaydi: POST /exam-attempt/:id/audio orqali olinadi
+        audio: listening && (p.audioKey || p.audioUrl) ? audioInfo(p.audioPlayLimit, plays[`p:${p.id}`] ?? 0) : null,
         options: p.options,
         questions: await Promise.all(
           p.questions.map(async (q) => ({
@@ -131,8 +140,7 @@ export class SectionContentService {
             prepTimeSec: q.prepTimeSec,
             answerTimeSec: q.answerTimeSec,
             meta: q.meta,
-            audio:
-              listening && (q.audioKey || q.audioUrl) ? { playLimit: p.audioPlayLimit, played: plays[`q:${q.id}`] ?? 0 } : null,
+            audio: listening && (q.audioKey || q.audioUrl) ? audioInfo(p.audioPlayLimit, plays[`q:${q.id}`] ?? 0) : null,
             options: q.options,
             media: await Promise.all(
               q.media.map(async (m) => ({ id: m.id, kind: m.kind, caption: m.caption, url: await this.resolve(m.url, m.storageKey) })),
@@ -158,10 +166,16 @@ export class SectionContentService {
 
   /**
    * Listening audiosi uchun havola beradi va eshittirish sonini hisoblaydi (partning audioPlayLimit i bo'yicha).
-   * DIQQAT: server havola berish sonini cheklaydi. Havola 20 daqiqa amal qiladi; pleyerning o'zida
-   * "qayta eshittirish yo'q" qoidasi frontendda ham bo'lishi kerak. Ochiq (public) bucketda havolani cheklab bo'lmaydi.
+   * opts.unlimited = true (practice): hisoblanmaydi, limit yo'q, havola uzoqroq amal qiladi.
+   * DIQQAT: server havola berish sonini cheklaydi. Mock'da pleyerning o'zida ham "qayta eshittirish yo'q" qoidasi
+   * frontendda bo'lishi kerak. Ochiq (public) bucketda havolani cheklab bo'lmaydi.
    */
-  async issueAudio(sectionAttemptId: string, sectionId: string, target: { partId?: string; questionId?: string }) {
+  async issueAudio(
+    sectionAttemptId: string,
+    sectionId: string,
+    target: { partId?: string; questionId?: string },
+    opts: { unlimited?: boolean } = {},
+  ) {
     let key: string;
     let audioKey: string | null;
     let audioUrl: string | null;
@@ -187,6 +201,11 @@ export class SectionContentService {
       limit = q.part.audioPlayLimit;
     } else {
       throw new NotFoundException('partId yoki questionId kerak');
+    }
+
+    if (opts.unlimited) {
+      const url = await this.resolve(audioUrl, audioKey, PRACTICE_AUDIO_URL_TTL);
+      return { url, played: null, playLimit: null, remaining: null, unlimited: true, urlExpiresInSec: PRACTICE_AUDIO_URL_TTL };
     }
 
     const played = await this.prisma.$transaction(async (tx) => {

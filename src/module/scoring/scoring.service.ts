@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { ExamType, Prisma, QuestionType, Skill } from '@prisma/client';
-import { MAX_SKILL_SCORE, average, cefrFromScore, clamp, round1 } from '../../common/scoring';
+import { AttemptMode, ExamType, Prisma, QuestionType, Skill } from '@prisma/client';
+import { MAX_SKILL_SCORE, average, cefrFromScore, clamp, linearScale, round1 } from '../../common/scoring';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { ScoreConversionService } from './score-conversion.service';
 
@@ -68,11 +68,16 @@ export class ScoringService {
     }
   }
 
-  /** Bo'lim urinishidagi javoblarni tekshiradi, raw va 0-75 ballni SectionAttempt ga yozadi (status o'zgarmaydi) */
+  /**
+   * Bo'lim urinishidagi javoblarni tekshiradi, raw va 0-75 ballni SectionAttempt ga yozadi (status o'zgarmaydi).
+   * Practice: 35 savollik rasmiy jadval qo'llanilmaydi (savollar soni boshqacha bo'lishi mumkin),
+   * ball chiziqli hisoblanadi: to'g'ri javoblar ulushi * bo'lim maksimali.
+   */
   async gradeObjectiveSection(sectionAttemptId: string) {
     const sa = await this.prisma.sectionAttempt.findUnique({
       where: { id: sectionAttemptId },
       include: {
+        attempt: { select: { mode: true } },
         section: { select: { id: true, skill: true, examId: true, maxScore: true } },
         answers: {
           select: { id: true, questionId: true, selectedOptionId: true, selectedPartOptionId: true, textAnswer: true },
@@ -85,6 +90,7 @@ export class ScoringService {
     if (skill !== Skill.LISTENING && skill !== Skill.READING) {
       throw new BadRequestException('Avtomatik tekshirish faqat Listening va Reading uchun');
     }
+    const practice = sa.attempt.mode === AttemptMode.PRACTICE;
 
     const questions = await this.prisma.question.findMany({
       where: { part: { sectionId: sa.sectionId } },
@@ -122,8 +128,16 @@ export class ScoringService {
       );
     }
 
-    const { scaled, source } = await this.conversions.convert(examId, skill, raw, maxRaw);
-    const score = round1(clamp((scaled * sa.section.maxScore) / MAX_SKILL_SCORE, 0, sa.section.maxScore));
+    let score: number;
+    let source: string;
+    if (practice) {
+      score = linearScale(raw, maxRaw, sa.section.maxScore);
+      source = 'practice-linear';
+    } else {
+      const converted = await this.conversions.convert(examId, skill, raw, maxRaw);
+      score = round1(clamp((converted.scaled * sa.section.maxScore) / MAX_SKILL_SCORE, 0, sa.section.maxScore));
+      source = String(converted.source);
+    }
 
     await this.prisma.$transaction([
       ...updates,
@@ -172,7 +186,8 @@ export class ScoringService {
 
   /**
    * Bo'lim ballarini ExamAttempt ga ko'chiradi. Imtihonning HAR BIR bo'limi uchun ball bo'lsa,
-   * umumiy ball (o'rtacha) hisoblanadi, urinish COMPLETED bo'ladi. CEFR faqat to'liq Multilevel uchun.
+   * urinish COMPLETED bo'ladi. Umumiy ball (o'rtacha) va CEFR faqat Mock (FULL / CUSTOM) uchun hisoblanadi:
+   * practice'da bitta skill bor, shuning uchun totalScore va cefrLevel null qoladi.
    * Eslatma: topshirilmagan bo'lim uchun SectionAttempt (score = 0) 10-bo'limda yaratiladi.
    */
   async syncAttemptScores(attemptId: string) {
@@ -185,6 +200,8 @@ export class ScoringService {
     });
     if (!attempt) throw new NotFoundException('Urinish topilmadi');
 
+    const practice = attempt.mode === AttemptMode.PRACTICE;
+
     const bySkill = new Map<Skill, number>();
     for (const s of attempt.sections) {
       if (s.score !== null) bySkill.set(s.section.skill, s.score);
@@ -194,7 +211,7 @@ export class ScoringService {
       attempt.sections.some((s) => s.sectionId === es.id && s.score !== null),
     );
 
-    const totalScore = complete ? average([...bySkill.values()]) : null;
+    const totalScore = complete && !practice ? average([...bySkill.values()]) : null;
     const cefrLevel =
       complete && totalScore !== null && attempt.exam.type === ExamType.FULL_MULTILEVEL ? cefrFromScore(totalScore) : null;
 

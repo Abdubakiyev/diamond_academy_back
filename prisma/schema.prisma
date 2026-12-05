@@ -8,6 +8,7 @@
 //   3) Daraja aniqlash testi (oddiy)
 //   4) Multilevel imtihon: Exam -> Section -> Part -> Question
 //   5) Topshirish: Attempt -> SectionAttempt -> Answer -> AiEvaluation
+//   6) Practice test: bitta skill, vaqtsiz (ExamType.PRACTICE + AttemptMode.PRACTICE)
 // ============================================================================
 
 generator client {
@@ -15,8 +16,8 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL")
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
 
 // ============================================================================
@@ -91,6 +92,13 @@ enum Skill {
 enum ExamType {
   FULL_MULTILEVEL // To'liq multilevel (4 bo'lim)
   CUSTOM          // Admin yaratgan alohida test (bitta skill yoki aralash), vaqtini admin qo'yadi
+  PRACTICE        // Mashq testi: aynan bitta skill, vaqt chegarasiz, istalgan payt yakunlanadi
+}
+
+// Urinish rejimi: TIMED = vaqtli (mock/custom), PRACTICE = vaqtsiz mashq
+enum AttemptMode {
+  TIMED
+  PRACTICE
 }
 
 enum QuestionType {
@@ -170,7 +178,7 @@ model User {
   id       String  @id @default(uuid())
   name     String
   phone    String  @unique
-  password String? 
+  password String?
   role     Role    @default(USER)
   isActive Boolean @default(true)
 
@@ -181,10 +189,10 @@ model User {
 
   examPayments ExamPayment[]
   results      TestResult[]
-  ads     Advertisement[]
+  ads          Advertisement[]
 
   student           Student?
-  parentLinks       ParentStudent[] 
+  parentLinks       ParentStudent[]
   taughtGroups      Group[]                @relation("GroupTeacher")
   createdCourses    Course[]               @relation("CourseCreator")
   submissions       AssignmentSubmission[] @relation("SubmissionAuthor")
@@ -235,11 +243,11 @@ model Student {
   userId   String? @unique // Talaba saytda akkaunt ochgan bo'lsa bog'lanadi
   isActive Boolean @default(true)
 
-  group       Group        @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  user        User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  group       Group           @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user        User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
   attendances Attendance[]
   payments    Payment[]
-  parentLinks ParentStudent[] 
+  parentLinks ParentStudent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -348,7 +356,6 @@ model GroupFee {
   @@unique([groupId, month])
   @@index([groupId])
 }
-
 
 // 🔐 SAYTGA KIRISH PAROLI
 model AccessCode {
@@ -589,7 +596,7 @@ model TestResult {
 }
 
 // ============================================================================
-// 4) MULTILEVEL IMTIHON (CEFR) + ALOHIDA TESTLAR
+// 4) MULTILEVEL IMTIHON (CEFR) + ALOHIDA TESTLAR + PRACTICE
 //
 //   Exam -> ExamSection (skill) -> ExamPart -> Question -> QuestionOption
 //                                          \-> PartOption (umumiy variantlar banki)
@@ -601,18 +608,26 @@ model TestResult {
 //                   P4 MIXED: MCQ(4)+T/F/NG(5) | P5 MIXED: GAP_FILL(4)+MCQ(2)
 //   WRITING   : 2 ta topshiriq (WRITING_TASK)
 //   SPEAKING  : 3 qism (INTERVIEW / PICTURE / DISCUSSION)
+//
+// PRACTICE: yuqoridagi tuzilmaning bitta bo'limi (aynan 1 ta ExamSection),
+//           taymersiz. Qoidalar servis qatlamida tekshiriladi.
 // ============================================================================
 
 model Exam {
-  id          String   @id @default(uuid())
+  id          String    @id @default(uuid())
   title       String
   description String?
-  type        ExamType @default(FULL_MULTILEVEL)
+  type        ExamType  @default(FULL_MULTILEVEL)
   levelId     String?
-  isPublished Boolean  @default(false)
+  isPublished Boolean   @default(false)
   archivedAt  DateTime? // O'chirish o'rniga arxivlash (natijalar saqlanib qoladi)
 
+  // Faqat type = PRACTICE uchun: qaysi skill ekanini bildiradi (filtrlash uchun).
+  // Servis qatlami uni yagona ExamSection.skill bilan bir xil qilib saqlaydi.
+  practiceSkill Skill?
+
   // CUSTOM testlar uchun umumiy vaqt (daqiqa). Bo'lim/part vaqtlari alohida ham berilishi mumkin.
+  // PRACTICE uchun ishlatilmaydi.
   durationMinutes Int?
 
   // Narx (so'm). 0 = bepul test. Admin har bir test uchun alohida belgilaydi.
@@ -631,6 +646,7 @@ model Exam {
   updatedAt DateTime @updatedAt
 
   @@index([type])
+  @@index([type, practiceSkill])
   @@index([isPublished])
   @@index([createdById])
 }
@@ -643,7 +659,7 @@ model ExamSection {
   order        Int     @default(0)
   title        String?
   instructions String?
-  timeLimitSec Int? // Bo'lim vaqti (sekund)
+  timeLimitSec Int? // Bo'lim vaqti (sekund). PRACTICE da null qoladi
   maxScore     Float   @default(75) // Multilevelda har bir skill 0-75
 
   exam     Exam             @relation(fields: [examId], references: [id], onDelete: Cascade)
@@ -670,7 +686,7 @@ model ExamPart {
   // Listening
   audioUrl       String?
   audioKey       String?
-  audioPlayLimit Int     @default(2) // Audio necha marta eshittiriladi (admin o'zgartiradi)
+  audioPlayLimit Int     @default(2) // Audio necha marta eshittiriladi (admin o'zgartiradi). PRACTICE da e'tiborga olinmaydi
 
   // Reading matni (gap fill: bo'sh joylar [1], [2] ... bilan belgilanadi)
   passageText String?
@@ -678,7 +694,7 @@ model ExamPart {
   imageUrl    String?
   imageKey    String?
 
-  // Vaqtlar (sekund)
+  // Vaqtlar (sekund). PRACTICE da faqat tavsiya sifatida ko'rsatiladi, majburiy emas
   timeLimitSec  Int?
   prepTimeSec   Int? // Speaking: tayyorlanish
   answerTimeSec Int? // Speaking: javob berish
@@ -744,7 +760,7 @@ model Question {
   // Writing:  {"taskNo":"1.1","kind":"informal_letter","recipient":"friend"}
   // Speaking: {"subPart":"1.2","bulletPoints":["..."],"stance":"for"}
   meta        Json?
-  explanation String?
+  explanation String? // Practice natijasida ko'rsatilmaydi (faqat "xato" + to'g'ri javob)
 
   part              ExamPart         @relation(fields: [partId], references: [id], onDelete: Cascade)
   correctPartOption PartOption?      @relation("PartOptionCorrect", fields: [correctPartOptionId], references: [id], onDelete: SetNull)
@@ -816,6 +832,9 @@ model ExamAttempt {
   userId String
   examId String
 
+  // TIMED = mock/custom (taymer bor), PRACTICE = vaqtsiz mashq
+  mode AttemptMode @default(TIMED)
+
   status     AttemptStatus @default(IN_PROGRESS)
   startedAt  DateTime      @default(now())
   finishedAt DateTime?
@@ -827,6 +846,7 @@ model ExamAttempt {
   payment    ExamPayment?   @relation(fields: [paymentId], references: [id], onDelete: SetNull)
 
   // Yakuniy natijalar (bo'limlar tayyor bo'lgach hisoblanadi), 0-75
+  // PRACTICE da faqat tegishli skill maydoni to'ldiriladi; totalScore va cefrLevel null qoladi
   listeningScore Float?
   readingScore   Float?
   writingScore   Float?
@@ -845,6 +865,7 @@ model ExamAttempt {
   @@index([examId])
   @@index([status])
   @@index([userId, examId])
+  @@index([userId, mode])
 }
 
 // 💳 Test uchun to'lov (faqat to'lashi kerak bo'lgan foydalanuvchilar uchun yaratiladi)
@@ -886,7 +907,7 @@ model SectionAttempt {
 
   status     AttemptStatus @default(IN_PROGRESS)
   startedAt  DateTime      @default(now())
-  expiresAt  DateTime? // startedAt + timeLimitSec
+  expiresAt  DateTime? // startedAt + timeLimitSec. PRACTICE da doim null (vaqt chegarasi yo'q)
   finishedAt DateTime?
 
   rawScore  Float? // To'g'ri javoblar soni (Listening / Reading)

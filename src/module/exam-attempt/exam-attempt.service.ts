@@ -6,7 +6,7 @@ import {
   NotFoundException,
   OnModuleInit,
 } from '@nestjs/common';
-import { AttemptStatus, ExamType, Prisma, QuestionType, Role, Skill } from '@prisma/client';
+import { AttemptMode, AttemptStatus, ExamType, Prisma, QuestionType, Role, Skill } from '@prisma/client';
 import type { AuthUser } from '../../common/current-user.decorator';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { AiEvaluationService } from '../ai-evaluation/ai-evaluation.service';
@@ -42,7 +42,7 @@ export class ExamAttemptService implements OnModuleInit {
     return Number(process.env.EXAM_GRACE_SEC || 10) * 1000;
   }
 
-  /** Foydalanuvchi tashlab ketgan imtihon necha soatdan keyin avtomatik yakunlanadi */
+  /** Foydalanuvchi tashlab ketgan imtihon necha soatdan keyin avtomatik yakunlanadi (faqat vaqtli urinishlar) */
   private get abandonMs() {
     return Number(process.env.EXAM_ABANDON_HOURS || 6) * 60 * 60 * 1000;
   }
@@ -100,7 +100,7 @@ export class ExamAttemptService implements OnModuleInit {
   async start(user: AuthUser, dto: StartAttemptDto) {
     const exam = await this.prisma.exam.findUnique({
       where: { id: dto.examId },
-      select: { id: true, isPublished: true, archivedAt: true, _count: { select: { sections: true } } },
+      select: { id: true, type: true, isPublished: true, archivedAt: true, _count: { select: { sections: true } } },
     });
     const staff = user.role === Role.ADMIN || user.role === Role.TEACHER;
     if (!exam || (!staff && (!exam.isPublished || exam.archivedAt))) throw new NotFoundException('Imtihon topilmadi');
@@ -114,10 +114,11 @@ export class ExamAttemptService implements OnModuleInit {
     if (resume) return { attemptId: resume.id, resumed: true };
 
     const grant = await this.access.resolveForAttempt(user.id, user.role, dto.examId); // to'lov kerak bo'lsa 402
+    const mode = exam.type === ExamType.PRACTICE ? AttemptMode.PRACTICE : AttemptMode.TIMED;
 
     try {
       const attempt = await this.prisma.examAttempt.create({
-        data: { userId: user.id, examId: dto.examId, accessType: grant.accessType, paymentId: grant.paymentId },
+        data: { userId: user.id, examId: dto.examId, accessType: grant.accessType, paymentId: grant.paymentId, mode },
         select: { id: true },
       });
       return { attemptId: attempt.id, resumed: false };
@@ -157,6 +158,7 @@ export class ExamAttemptService implements OnModuleInit {
 
     return {
       attemptId: attempt.id,
+      mode: attempt.mode,
       status: attempt.status,
       startedAt: attempt.startedAt,
       finishedAt: attempt.finishedAt,
@@ -169,15 +171,16 @@ export class ExamAttemptService implements OnModuleInit {
 
   /* ───────────── Bo'limni boshlash va mazmuni ───────────── */
 
-  private async sectionPayload(attemptId: string, sectionAttemptId: string) {
+  private async sectionPayload(attemptId: string, sectionAttemptId: string, practice: boolean) {
     const sa = await this.prisma.sectionAttempt.findUniqueOrThrow({ where: { id: sectionAttemptId } });
-    const content = await this.content.buildContent(sa.sectionId, sa.id);
+    const content = await this.content.buildContent(sa.sectionId, sa.id, { practice });
     return {
       attemptId,
+      mode: practice ? AttemptMode.PRACTICE : AttemptMode.TIMED,
       sectionAttemptId: sa.id,
       startedAt: sa.startedAt,
-      expiresAt: sa.expiresAt,
-      remainingSec: this.remainingSec(sa.expiresAt),
+      expiresAt: sa.expiresAt, // practice'da doim null
+      remainingSec: this.remainingSec(sa.expiresAt), // practice'da null: frontend taymer ko'rsatmaydi
       serverTime: new Date(),
       ...content,
     };
@@ -187,13 +190,14 @@ export class ExamAttemptService implements OnModuleInit {
     await this.settleExpired(attemptId, user);
     const attempt = await this.getOwnAttempt(user, attemptId);
     if (attempt.status !== AttemptStatus.IN_PROGRESS) throw new ConflictException('Imtihon yakunlangan');
+    const practice = attempt.mode === AttemptMode.PRACTICE;
 
     const section = attempt.exam.sections.find((s) => s.id === sectionId);
     if (!section) throw new NotFoundException('Bo‘lim topilmadi');
 
     const existing = attempt.sections.find((s) => s.sectionId === sectionId);
     if (existing) {
-      if (existing.status === AttemptStatus.IN_PROGRESS) return this.sectionPayload(attemptId, existing.id); // davom ettirish
+      if (existing.status === AttemptStatus.IN_PROGRESS) return this.sectionPayload(attemptId, existing.id, practice); // davom ettirish
       throw new ConflictException('Bu bo‘lim allaqachon topshirilgan');
     }
     if (attempt.sections.some((s) => s.status === AttemptStatus.IN_PROGRESS)) {
@@ -213,7 +217,9 @@ export class ExamAttemptService implements OnModuleInit {
       throw new ConflictException('Imtihon vaqti tugagan');
     }
 
-    let expiresAt: Date | null = section.timeLimitSec ? new Date(now.getTime() + section.timeLimitSec * 1000) : null;
+    // Practice: vaqt chegarasi yo'q, expiresAt doim null
+    let expiresAt: Date | null =
+      !practice && section.timeLimitSec ? new Date(now.getTime() + section.timeLimitSec * 1000) : null;
     if (deadline && (!expiresAt || deadline < expiresAt)) expiresAt = deadline;
 
     let sectionAttemptId: string;
@@ -234,7 +240,7 @@ export class ExamAttemptService implements OnModuleInit {
     }
 
     await this.touch(attemptId);
-    return this.sectionPayload(attemptId, sectionAttemptId);
+    return this.sectionPayload(attemptId, sectionAttemptId, practice);
   }
 
   async getSectionContent(user: AuthUser, attemptId: string, sectionId: string) {
@@ -243,7 +249,7 @@ export class ExamAttemptService implements OnModuleInit {
     const sa = attempt.sections.find((s) => s.sectionId === sectionId);
     if (!sa) throw new NotFoundException('Bo‘lim hali boshlanmagan');
     if (sa.status !== AttemptStatus.IN_PROGRESS) throw new ConflictException('Bu bo‘lim yakunlangan');
-    return this.sectionPayload(attemptId, sa.id);
+    return this.sectionPayload(attemptId, sa.id, attempt.mode === AttemptMode.PRACTICE);
   }
 
   /** Joriy (davom etayotgan) bo'lim urinishini topadi va vaqti tugamaganini tekshiradi */
@@ -369,6 +375,7 @@ export class ExamAttemptService implements OnModuleInit {
           break;
       }
 
+      // Speaking'da qayta yozilsa, eski audio storage'dan o'chiriladi
       const previous = oldAudio.get(q.id);
       if (previous && previous !== data.audioKey) removeKeys.push(previous);
 
@@ -400,8 +407,13 @@ export class ExamAttemptService implements OnModuleInit {
 
   async playAudio(user: AuthUser, attemptId: string, dto: PlayAudioDto) {
     if (!!dto.partId === !!dto.questionId) throw new BadRequestException('partId yoki questionId dan aynan bittasini yuboring');
-    const { sa } = await this.requireActiveSection(user, attemptId);
-    return this.content.issueAudio(sa.id, sa.sectionId, { partId: dto.partId, questionId: dto.questionId });
+    const { attempt, sa } = await this.requireActiveSection(user, attemptId);
+    return this.content.issueAudio(
+      sa.id,
+      sa.sectionId,
+      { partId: dto.partId, questionId: dto.questionId },
+      { unlimited: attempt.mode === AttemptMode.PRACTICE }, // practice: cheksiz eshittirish
+    );
   }
 
   /* ───────────── Topshirish va yakunlash ───────────── */
@@ -516,10 +528,10 @@ export class ExamAttemptService implements OnModuleInit {
       });
     }
 
-    await this.scoring.syncAttemptScores(attemptId); // hammasi baholangan bo'lsa COMPLETED + CEFR
+    await this.scoring.syncAttemptScores(attemptId); // hammasi baholangan bo'lsa COMPLETED (+ CEFR faqat to'liq Multilevel)
   }
 
-  /** Vaqti tugagan bo'limlarni (va CUSTOM umumiy vaqti tugagan urinishni) lazy tarzda yopadi */
+  /** Vaqti tugagan bo'limlarni (va CUSTOM umumiy vaqti tugagan urinishni) lazy tarzda yopadi. Practice'da hech narsa yopilmaydi. */
   private async settleExpired(attemptId: string, user?: AuthUser) {
     if (user) {
       const own = await this.prisma.examAttempt.count({ where: { id: attemptId, userId: user.id } });
@@ -547,7 +559,10 @@ export class ExamAttemptService implements OnModuleInit {
     }
   }
 
-  /** Har daqiqada: vaqti tugagan bo'limlarni yopadi, tashlab ketilgan urinishlarni yakunlaydi */
+  /**
+   * Har daqiqada: vaqti tugagan bo'limlarni yopadi, tashlab ketilgan VAQTLI urinishlarni yakunlaydi.
+   * Practice urinishlar (mode = PRACTICE) tashlab ketilgan deb yopilmaydi: foydalanuvchi keyin davom ettira oladi.
+   */
   private async sweep() {
     const now = Date.now();
 
@@ -574,6 +589,7 @@ export class ExamAttemptService implements OnModuleInit {
     const stale = await this.prisma.examAttempt.findMany({
       where: {
         status: AttemptStatus.IN_PROGRESS,
+        mode: AttemptMode.TIMED,
         updatedAt: { lt: new Date(now - this.abandonMs) },
         sections: { none: { status: AttemptStatus.IN_PROGRESS } },
       },

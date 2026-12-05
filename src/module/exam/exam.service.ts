@@ -115,6 +115,7 @@ export class ExamService {
     if (dto.levelId) await this.assertLevelExists(dto.levelId);
 
     let sections: Prisma.ExamSectionCreateWithoutExamInput[];
+    let practiceSkill: Skill | null = null;
 
     if (type === ExamType.FULL_MULTILEVEL) {
       if (dto.durationMinutes !== undefined || (dto.skills && dto.skills.length > 0)) {
@@ -128,6 +129,17 @@ export class ExamService {
         title: FULL_DEFAULTS[skill].title,
         timeLimitSec: FULL_DEFAULTS[skill].timeLimitSec,
       }));
+    } else if (type === ExamType.PRACTICE) {
+      if (dto.durationMinutes !== undefined) {
+        throw new BadRequestException('Practice testda vaqt chegarasi bo‘lmaydi (durationMinutes bermang)');
+      }
+      const skills = [...new Set(dto.skills ?? [])];
+      if (skills.length !== 1) {
+        throw new BadRequestException('Practice test uchun aynan bitta skill tanlang, masalan skills: ["LISTENING"]');
+      }
+      practiceSkill = skills[0];
+      // Practice bo'limida timeLimitSec berilmaydi: vaqt chegarasi yo'q
+      sections = [{ skill: practiceSkill, order: 1, title: FULL_DEFAULTS[practiceSkill].title }];
     } else {
       if (dto.durationMinutes === undefined) {
         throw new BadRequestException('CUSTOM test uchun umumiy vaqtni (durationMinutes) kiriting');
@@ -141,6 +153,7 @@ export class ExamService {
         title: dto.title.trim(),
         description: dto.description,
         type,
+        practiceSkill,
         levelId: dto.levelId,
         price: dto.price ?? 0,
         durationMinutes: type === ExamType.CUSTOM ? dto.durationMinutes : null,
@@ -157,6 +170,7 @@ export class ExamService {
     const where: Prisma.ExamWhereInput = {};
 
     if (query.type) where.type = query.type;
+    if (query.skill) where.practiceSkill = query.skill;
     if (query.levelId) where.levelId = query.levelId;
     if (query.search) where.title = { contains: query.search, mode: 'insensitive' };
 
@@ -184,6 +198,7 @@ export class ExamService {
           title: true,
           description: true,
           type: true,
+          practiceSkill: true,
           isPublished: true,
           archivedAt: true,
           durationMinutes: true,
@@ -267,7 +282,11 @@ export class ExamService {
     const exam = await this.getManageableExam(user, id);
 
     if (dto.durationMinutes !== undefined && exam.type !== ExamType.CUSTOM) {
-      throw new BadRequestException('Umumiy vaqt faqat CUSTOM test uchun. Multilevelda bo‘lim vaqtlarini o‘zgartiring');
+      throw new BadRequestException(
+        exam.type === ExamType.PRACTICE
+          ? 'Practice testda vaqt chegarasi bo‘lmaydi'
+          : 'Umumiy vaqt faqat CUSTOM test uchun. Multilevelda bo‘lim vaqtlarini o‘zgartiring',
+      );
     }
     if (dto.levelId) await this.assertLevelExists(dto.levelId);
 
@@ -316,6 +335,9 @@ export class ExamService {
       for (const skill of SKILL_ORDER) {
         if (!exam.sections.some((s) => s.skill === skill)) problems.push(`${skill} bo‘limi yo‘q`);
       }
+    } else if (exam.type === ExamType.PRACTICE) {
+      // Practice: aynan bitta bo'lim, vaqt talab qilinmaydi
+      if (exam.sections.length !== 1) problems.push('Practice testda aynan bitta bo‘lim bo‘lishi kerak');
     } else {
       if (exam.sections.length === 0) problems.push('Kamida bitta bo‘lim qo‘shing');
       const allSectionsTimed = exam.sections.length > 0 && exam.sections.every((s) => s.timeLimitSec);
@@ -398,7 +420,9 @@ export class ExamService {
   async addSection(user: AuthUser, examId: string, dto: CreateSectionDto) {
     const exam = await this.getManageableExam(user, examId);
     if (exam.type !== ExamType.CUSTOM) {
-      throw new BadRequestException('To‘liq Multilevelda bo‘limlar tayyor (4 ta). Bo‘lim qo‘shish faqat CUSTOM testda');
+      throw new BadRequestException(
+        'Bo‘lim qo‘shish faqat CUSTOM testda mumkin. Multilevelda 4 ta bo‘lim tayyor, practice testda esa aynan bitta bo‘lim bo‘ladi',
+      );
     }
     if (await this.hasAttempts(examId)) {
       throw new ConflictException('Bu imtihonda urinishlar bor, tuzilmani o‘zgartirib bo‘lmaydi');
@@ -424,7 +448,11 @@ export class ExamService {
   }
 
   async updateSection(user: AuthUser, sectionId: string, dto: UpdateSectionDto) {
-    await this.getManageableSection(user, sectionId);
+    const section = await this.getManageableSection(user, sectionId);
+
+    if (section.exam.type === ExamType.PRACTICE && dto.timeLimitSec) {
+      throw new BadRequestException('Practice testda vaqt chegarasi bo‘lmaydi');
+    }
 
     return this.prisma.examSection.update({
       where: { id: sectionId },
@@ -441,7 +469,7 @@ export class ExamService {
   async removeSection(user: AuthUser, sectionId: string) {
     const section = await this.getManageableSection(user, sectionId);
     if (section.exam.type !== ExamType.CUSTOM) {
-      throw new BadRequestException('To‘liq Multilevelning bo‘limlarini o‘chirib bo‘lmaydi');
+      throw new BadRequestException('Faqat CUSTOM testning bo‘limini o‘chirish mumkin');
     }
     if (await this.hasAttempts(section.examId)) {
       throw new ConflictException('Bu imtihonda urinishlar bor, tuzilmani o‘zgartirib bo‘lmaydi');

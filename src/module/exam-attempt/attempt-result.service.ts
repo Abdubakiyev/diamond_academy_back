@@ -1,5 +1,5 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { AttemptStatus, Prisma, Role, Skill } from '@prisma/client';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { AttemptMode, AttemptStatus, Prisma, Role, Skill } from '@prisma/client';
 import type { AuthUser } from '../../common/current-user.decorator';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { AiEvaluationService } from '../ai-evaluation/ai-evaluation.service';
@@ -18,6 +18,7 @@ export class AttemptResultService {
 
   private readonly listSelect = {
     id: true,
+    mode: true,
     status: true,
     startedAt: true,
     finishedAt: true,
@@ -27,7 +28,7 @@ export class AttemptResultService {
     readingScore: true,
     writingScore: true,
     speakingScore: true,
-    exam: { select: { id: true, title: true, type: true } },
+    exam: { select: { id: true, title: true, type: true, practiceSkill: true } },
   } satisfies Prisma.ExamAttemptSelect;
 
   /** Talabaning o'z urinishlari */
@@ -82,6 +83,7 @@ export class AttemptResultService {
       select: {
         id: true,
         userId: true,
+        mode: true,
         status: true,
         startedAt: true,
         finishedAt: true,
@@ -118,6 +120,8 @@ export class AttemptResultService {
       throw new ConflictException('Imtihon hali yakunlanmagan');
     }
 
+    const practice = attempt.mode === AttemptMode.PRACTICE;
+
     const sections = [...attempt.sections]
       .sort((a, b) => a.section.order - b.section.order)
       .map((s) => ({
@@ -135,10 +139,25 @@ export class AttemptResultService {
 
     const pending = sections.some((s) => s.status !== AttemptStatus.COMPLETED) || attempt.status !== AttemptStatus.COMPLETED;
     const evaluations = await this.ai.getForAttempt(attemptId);
-    const review = await this.buildReview(attempt.sections.filter((s) => s.section.skill === Skill.LISTENING || s.section.skill === Skill.READING));
+    const review = await this.buildReview(
+      attempt.sections.filter((s) => s.section.skill === Skill.LISTENING || s.section.skill === Skill.READING),
+      practice,
+    );
+
+    // Practice: qaysi savollar xato / javobsiz ekanini umumlashtirish (Listening / Reading uchun)
+    const flat = review.flatMap((r) => r.parts.flatMap((p) => p.questions));
+    const summary = practice
+      ? {
+          total: flat.length,
+          correct: flat.filter((q) => q.isCorrect).length,
+          wrong: flat.filter((q) => q.answered && !q.isCorrect).length,
+          unanswered: flat.filter((q) => !q.answered).length,
+        }
+      : undefined;
 
     return {
       attemptId: attempt.id,
+      mode: attempt.mode,
       status: attempt.status,
       pending,
       user: isStaff ? attempt.user : undefined,
@@ -154,15 +173,22 @@ export class AttemptResultService {
         cefr: attempt.cefrLevel,
       },
       sections,
+      summary,
       review,
       evaluations,
     };
   }
 
-  /** Listening / Reading: har bir savol, talaba javobi, to'g'ri/noto'g'ri (va to'g'ri javob) */
-  private async buildReview(sas: { id: string; sectionId: string; section: { skill: Skill; title: string | null } }[]) {
+  /**
+   * Listening / Reading: har bir savol, talaba javobi, to'g'ri/noto'g'ri va to'g'ri javob.
+   * Practice'da to'g'ri javob doim ko'rsatiladi, tushuntirish (explanation) esa hech qachon chiqmaydi.
+   */
+  private async buildReview(
+    sas: { id: string; sectionId: string; section: { skill: Skill; title: string | null } }[],
+    practice = false,
+  ) {
     if (sas.length === 0) return [];
-    const reveal = this.showCorrect;
+    const reveal = practice || this.showCorrect;
 
     const sectionRows = await this.prisma.examSection.findMany({
       where: { id: { in: sas.map((s) => s.sectionId) } },
@@ -226,14 +252,15 @@ export class AttemptResultService {
               type: q.type,
               text: q.text,
               points: q.points,
-              answered: !!a,
+              // Javob qatori bor, lekin ichi bo'sh bo'lsa ham "javob berilmagan" hisoblanadi
+              answered: !!(a && (a.selectedOptionId || a.selectedPartOptionId || a.textAnswer?.trim())),
               yourAnswer: a ? { option: chosenOption ? { id: chosenOption.id, label: chosenOption.label, text: chosenOption.text } : null, partOption: chosenPart ?? null, text: a.textAnswer } : null,
               isCorrect: a?.isCorrect ?? false,
               pointsAwarded: a?.pointsAwarded ?? 0,
               correct: reveal
                 ? { options: correctOptions, partOption: correctPart ?? null, acceptedAnswers: q.acceptedAnswers }
                 : undefined,
-              explanation: reveal ? q.explanation : undefined,
+              explanation: reveal && !practice ? q.explanation : undefined,
             };
           }),
         })),

@@ -1,4 +1,4 @@
-import { ExamType } from '@prisma/client';
+import { ExamType, Skill } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsEnum, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
@@ -9,6 +9,11 @@ export class ListExamsQueryDto {
   @IsOptional()
   @IsEnum(ExamType)
   type?: ExamType;
+
+  /** Practice testlarni skill bo'yicha filtrlash (type=PRACTICE bilan birga ishlatiladi) */
+  @IsOptional()
+  @IsEnum(Skill)
+  skill?: Skill;
 
   @IsOptional()
   @IsUUID()
